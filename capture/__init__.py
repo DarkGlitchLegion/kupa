@@ -1,0 +1,1 @@
+"""Passive capture helpers."""
