@@ -11,14 +11,14 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-Live capture typically needs root or Linux packet-capture capabilities. Run `sudo .venv/bin/python main.py monitor --interface wlan0`; use `--filter 'tcp or udp'` for an optional BPF filter. Granting capabilities to a Python interpreter affects every script run by that interpreter; prefer a dedicated capture setup. Offline PCAP analysis and database/alert commands do not need root.
+Live capture typically needs root or Linux packet-capture capabilities. With the project venv activated, run `sudo "$(command -v python)" main.py monitor --interface wlan0`; this keeps `sudo` on the same interpreter that has Scapy installed. Use `--filter 'tcp or udp'` for an optional BPF filter. Granting capabilities to a Python interpreter affects every script run by that interpreter; prefer a dedicated capture setup. Offline PCAP analysis and database/alert commands do not need root.
 
 ## Commands
 
 ```sh
 python main.py info
 python main.py interfaces
-sudo python main.py monitor --interface wlan0 --filter 'tcp or udp'
+sudo "$(command -v python)" main.py monitor --interface wlan0 --filter 'tcp or udp'
 python main.py alerts --severity HIGH
 python main.py stats
 python main.py rules
@@ -26,9 +26,20 @@ python main.py rules --disable PORT_SCAN
 python main.py alert --id 1 --status ACKNOWLEDGED
 python main.py export --format json --output alerts.json
 python main.py analyze --file sample.pcap
+sudo "$(command -v python)" main.py discover
+sudo "$(command -v python)" main.py discover --subnet 192.168.1.0/24
+python main.py devices
+python main.py devices --details 192.168.1.10
+python main.py scan --target 192.168.1.10 --ports 22,80,443
 ```
 
 The database defaults to `kupa.db` in the project directory. Edit `config.py` to change database path, log location, time window, thresholds, suspicious ports, and cooldown. Security alerts are stored separately from application logs.
+
+## Network discovery and inventory
+
+Discovery is a separate, explicitly invoked operation. It selects the default-route interface and its attached IPv4 subnet, or accepts a subnet/interface override contained within that attached network. ARP replies provide IP/MAC records; `--icmp` optionally tries rate-limited ping for additional hosts (their MAC may be unavailable). Each completed scan records first/last-seen timestamps. Previously inventoried devices absent from the next scan of that subnet are labeled `NOT_SEEN`, which is not proof they are offline. Passive packet summaries update sent/received packet counts when an IP matches an inventoried device.
+
+The TCP `scan` command makes ordinary TCP connection attempts only to an IPv4 target inside the selected interface's attached subnet. Ports may be listed or ranged and are limited to 256 per invocation. Timeouts and inter-probe delays are configurable in `config.py`. A connection may be reported as open, closed, or no-response; filtered and unreachable states can be indistinguishable. Open ports are inventory data and do not create security alerts. Only scan networks and devices you are authorized to assess.
 
 ## Detection rules
 

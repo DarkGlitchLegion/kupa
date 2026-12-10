@@ -27,7 +27,22 @@ class Database:
                 CREATE TABLE IF NOT EXISTS packet_summaries(timestamp TEXT, protocol TEXT, packet_count INTEGER DEFAULT 1,
                 src_ip TEXT, dst_ip TEXT, PRIMARY KEY(timestamp, protocol, src_ip, dst_ip));
                 CREATE TABLE IF NOT EXISTS detection_rules(rule_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS application_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);""")
+                CREATE TABLE IF NOT EXISTS application_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS devices(
+                    ip TEXT PRIMARY KEY, mac TEXT, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+                    last_scan_id INTEGER, status TEXT NOT NULL DEFAULT 'SEEN', interface TEXT, subnet TEXT,
+                    tx_packets INTEGER NOT NULL DEFAULT 0, rx_packets INTEGER NOT NULL DEFAULT 0,
+                    last_traffic TEXT);
+                CREATE INDEX IF NOT EXISTS idx_devices_mac ON devices(mac);
+                CREATE TABLE IF NOT EXISTS device_scans(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL,
+                    subnet TEXT NOT NULL, interface TEXT NOT NULL, responded_count INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS device_ports(
+                    ip TEXT NOT NULL, port INTEGER NOT NULL, state TEXT NOT NULL, checked_at TEXT NOT NULL,
+                    PRIMARY KEY(ip, port));""")
+            device_columns = {row["name"] for row in db.execute("PRAGMA table_info(devices)")}
+            if "subnet" not in device_columns:
+                db.execute("ALTER TABLE devices ADD COLUMN subnet TEXT")
 
     def insert_alert(self, alert):
         with self.connect() as db:
@@ -62,6 +77,47 @@ class Database:
         with self.connect() as db:
             db.execute("INSERT INTO packet_summaries(timestamp,protocol,src_ip,dst_ip,packet_count) VALUES(?,?,?,?,1) ON CONFLICT(timestamp,protocol,src_ip,dst_ip) DO UPDATE SET packet_count=packet_count+1",
                        (ts, packet.get("protocol", "OTHER"), packet.get("src_ip") or "", packet.get("dst_ip") or ""))
+            if packet.get("src_ip"):
+                db.execute("UPDATE devices SET tx_packets=tx_packets+1,last_traffic=? WHERE ip=?", (ts, packet["src_ip"]))
+            if packet.get("dst_ip"):
+                db.execute("UPDATE devices SET rx_packets=rx_packets+1,last_traffic=? WHERE ip=?", (ts, packet["dst_ip"]))
+
+    def record_discovery(self, subnet, interface, devices):
+        """Commit a successful scan snapshot and flag previously seen hosts absent from it."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connect() as db:
+            cur = db.execute("INSERT INTO device_scans(timestamp,subnet,interface,responded_count) VALUES(?,?,?,?)",
+                             (now, str(subnet), interface, len(devices)))
+            scan_id = cur.lastrowid
+            db.execute("UPDATE devices SET status='NOT_SEEN' WHERE status='SEEN' AND subnet=?", (str(subnet),))
+            new_ips = set()
+            for device in devices:
+                ip, mac = device["ip"], device.get("mac")
+                exists = db.execute("SELECT 1 FROM devices WHERE ip=?", (ip,)).fetchone()
+                if not exists: new_ips.add(ip)
+                db.execute("""INSERT INTO devices(ip,mac,first_seen,last_seen,last_scan_id,status,interface,subnet)
+                    VALUES(?,?,?,?,?,'SEEN',?,?) ON CONFLICT(ip) DO UPDATE SET
+                    mac=COALESCE(excluded.mac,devices.mac), last_seen=excluded.last_seen,
+                    last_scan_id=excluded.last_scan_id,status='SEEN',interface=excluded.interface,subnet=excluded.subnet""",
+                    (ip, mac, now, now, scan_id, interface, str(subnet)))
+            return {"scan_id": scan_id, "timestamp": now, "new_ips": new_ips}
+
+    def list_devices(self, ip=None):
+        with self.connect() as db:
+            if ip:
+                row = db.execute("SELECT * FROM devices WHERE ip=?", (ip,)).fetchone()
+                if row is None: return None
+                result = dict(row)
+                result["ports"] = [dict(port) for port in db.execute("SELECT port,state,checked_at FROM device_ports WHERE ip=? ORDER BY port", (ip,))]
+                return result
+            return [dict(row) for row in db.execute("SELECT * FROM devices ORDER BY ip")]
+
+    def record_port_scan(self, ip, results):
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connect() as db:
+            db.execute("DELETE FROM device_ports WHERE ip=?", (ip,))
+            db.executemany("INSERT INTO device_ports(ip,port,state,checked_at) VALUES(?,?,?,?)",
+                           [(ip, int(port), state, now) for port, state in results.items()])
 
     def traffic_stats(self):
         with self.connect() as db:
